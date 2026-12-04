@@ -170,41 +170,76 @@ func (ufc *unsortedFieldCollector) asError() error {
 
 // nodeSortFunctionConfig returns a function that sorts nodes based on the config.
 func nodeSortFunctionConfig(c config.Config) nodeSortFunction {
-	var sorter ast.NodeLess = nil
-	unsortedFieldCollector := newUnsortedFieldCollector()
-	for name, fieldOrder := range c.FieldSortOrder {
-		sorter = ast.ChainNodeLess(sorter, byFieldOrder(name, fieldOrder, unsortedFieldCollector.collect))
+	var collector *unsortedFieldCollector
+	var comparators []ast.NodeLess
+	if len(c.FieldSortOrder) > 0 {
+		var collect unsortedFieldCollectorFunc
+		if c.RequireFieldSortOrderToMatchAllFieldsInNode {
+			collector = newUnsortedFieldCollector()
+			collect = collector.collect
+		}
+		comparators = append(comparators, byFieldOrders(c.FieldSortOrder, collect))
 	}
 	if c.SortFieldsByFieldName {
-		sorter = ast.ChainNodeLess(sorter, ast.ByFieldName)
+		comparators = append(comparators, ast.ByFieldName)
 	}
 	if c.SortFieldsByFieldNumber {
-		sorter = ast.ChainNodeLess(sorter, ast.ByFieldNumber)
+		comparators = append(comparators, ast.ByFieldNumber)
 	}
 	projection := identityProjection
 	if c.DNSSortOrder {
 		projection = dnsProjection
 	}
 	if c.SortRepeatedFieldsByContent {
-		sorter = ast.ChainNodeLess(sorter, ast.ByFieldValue(projection))
+		comparators = append(comparators, ast.ByFieldValue(projection))
 	}
 	for _, sf := range c.SortRepeatedFieldsBySubfield {
 		field, subfieldPath := parseSubfieldSpec(sf)
 		if len(subfieldPath) > 0 {
-			sorter = ast.ChainNodeLess(sorter, ast.ByFieldSubfieldPath(field, subfieldPath,
-				projection))
+			comparators = append(comparators, ast.ByFieldSubfieldPath(field, subfieldPath, projection))
 		}
 	}
-	if sorter != nil {
-		return func(parent *ast.Node, ns []*ast.Node) error {
-			ast.SortNodes(parent, ns, sorter, ast.ReverseOrdering(c.ReverseSort))
-			if c.RequireFieldSortOrderToMatchAllFieldsInNode {
-				return unsortedFieldCollector.asError()
+	sorter := chainNodeLess(comparators)
+	if sorter == nil {
+		return nil
+	}
+	return func(parent *ast.Node, ns []*ast.Node) error {
+		ast.SortNodes(parent, ns, sorter, ast.ReverseOrdering(c.ReverseSort))
+		if collector != nil {
+			return collector.asError()
+		}
+		return nil
+	}
+}
+
+// chainNodeLess combines non-nil comparators in order, or returns nil if none
+// are non-nil. A flat loop caps tied comparisons across N comparators at
+// 2N - 1 calls per pair instead of O(2^N) from nesting ast.ChainNodeLess.
+func chainNodeLess(comparators []ast.NodeLess) ast.NodeLess {
+	active := make([]ast.NodeLess, 0, len(comparators))
+	for _, less := range comparators {
+		if less != nil {
+			active = append(active, less)
+		}
+	}
+	switch len(active) {
+	case 0:
+		return nil
+	case 1:
+		return active[0]
+	}
+	last := len(active) - 1
+	return func(parent, a, b *ast.Node, isWholeSlice bool) bool {
+		for _, less := range active[:last] {
+			if less(parent, a, b, isWholeSlice) {
+				return true
 			}
-			return nil
+			if less(parent, b, a, isWholeSlice) {
+				return false
+			}
 		}
+		return active[last](parent, a, b, isWholeSlice)
 	}
-	return nil
 }
 
 // Returns the field and subfield path parts of spec "{field}.{subfield1}.{subfield2}...".
@@ -236,51 +271,44 @@ func valuesSortFunctionConfig(c config.Config) valuesSortFunction {
 	return nil
 }
 
-func getNodePriorityForByFieldOrder(parent, node *ast.Node, name string, priorities map[string]int, unsortedCollector unsortedFieldCollectorFunc) *int {
-	if parent != nil && parent.Name != name {
-		return nil
+// fieldOrderPriority returns node's 1-based priority from priorities, or
+// math.MaxInt for comment-only nodes so they sort last. If absent, it reports
+// node to unsortedCollector when non-nil and returns 0 so it sorts first.
+func fieldOrderPriority(parentName string, node *ast.Node, priorities map[string]int, unsortedCollector unsortedFieldCollectorFunc) int {
+	if node.IsCommentOnly() {
+		return math.MaxInt
 	}
-	if parent == nil && name != config.RootName {
-		return nil
+	prio, ok := priorities[node.Name]
+	if !ok && unsortedCollector != nil {
+		unsortedCollector(node.Name, node.Start.Line, parentName)
 	}
-	// CommentOnly nodes don't set priority below, and default to MaxInt, which keeps them at the bottom
-	prio := math.MaxInt
-
-	// Unknown fields will get the int nil value of 0 from the order map, and bubble to the top.
-	if !node.IsCommentOnly() {
-		var ok bool
-		prio, ok = priorities[node.Name]
-		if !ok {
-			parentName := config.RootName
-			if parent != nil {
-				parentName = parent.Name
-			}
-			unsortedCollector(node.Name, node.Start.Line, parentName)
-		}
-	}
-	return &prio
+	return prio
 }
 
-// byFieldOrder returns a NodeLess function that orders fields within a node named name
-// by the order specified in fieldOrder. Nodes sorted but not specified by the field order
-// are bubbled to the top and reported to unsortedCollector.
-func byFieldOrder(name string, fieldOrder []string, unsortedCollector unsortedFieldCollectorFunc) ast.NodeLess {
-	priorities := make(map[string]int)
-	for i, fieldName := range fieldOrder {
-		priorities[fieldName] = i + 1
+// byFieldOrders returns a NodeLess that orders fields within each configured
+// parent by fieldSortOrder. Fields absent from a matching parent's order sort
+// first and are reported to unsortedCollector if non-nil.
+func byFieldOrders(fieldSortOrder map[string][]string, unsortedCollector unsortedFieldCollectorFunc) ast.NodeLess {
+	prioritiesByParent := make(map[string]map[string]int, len(fieldSortOrder))
+	for parentName, fieldOrder := range fieldSortOrder {
+		priorities := make(map[string]int, len(fieldOrder))
+		for i, fieldName := range fieldOrder {
+			priorities[fieldName] = i + 1
+		}
+		prioritiesByParent[parentName] = priorities
 	}
 	return func(parent, ni, nj *ast.Node, isWholeSlice bool) bool {
 		if !isWholeSlice {
 			return false
 		}
-		vi := getNodePriorityForByFieldOrder(parent, ni, name, priorities, unsortedCollector)
-		vj := getNodePriorityForByFieldOrder(parent, nj, name, priorities, unsortedCollector)
-		if vi == nil {
-			return vj != nil
+		parentName := config.RootName
+		if parent != nil {
+			parentName = parent.Name
 		}
-		if vj == nil {
+		priorities, ok := prioritiesByParent[parentName]
+		if !ok {
 			return false
 		}
-		return *vi < *vj
+		return fieldOrderPriority(parentName, ni, priorities, unsortedCollector) < fieldOrderPriority(parentName, nj, priorities, unsortedCollector)
 	}
 }
